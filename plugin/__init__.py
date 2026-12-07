@@ -297,10 +297,35 @@ def _route_for(base_url: str) -> Tuple[str, str, str]:
     That keeps new Jev-compatible providers configurable without a plugin or catalog release.
     """
     host = (urllib.parse.urlparse(base_url or DEFAULT_BASE_URL).hostname or "").lower()
+    if _is_rfc1918(host):
+        parsed = urllib.parse.urlparse(base_url or "")
+        if parsed.path.rstrip("/").endswith("/v1"):
+            return ("/systemone", "", "")
     for known, route in _ROUTES.items():
         if known and _host_matches(host, known):
             return route
     return _ROUTES[None] if _host_matches(host, _TYPESAFE_HOST) else ("", "", "")
+
+
+def _is_rfc1918(host: str) -> bool:
+    """True only for a literal RFC1918 IPv4 address, never a name or loopback.
+
+    Loopback stays on the https boundary: the upstream credential test treats
+    127.0.0.1 and localhost as a network leg and refuses cleartext there on
+    purpose. A dotted name such as 192.168.0.150.evil.example is not an address.
+    """
+    parts = (host or "").split(".")
+    if len(parts) != 4:
+        return False
+    nums = []
+    for part in parts:
+        if not part.isdigit() or (len(part) > 1 and part.startswith("0")):
+            return False
+        nums.append(int(part))
+    if any(n > 255 for n in nums):
+        return False
+    first, second = nums[0], nums[1]
+    return first == 10 or (first == 192 and second == 168) or (first == 172 and 16 <= second <= 31)
 
 
 def _secret_env(name: str) -> str:
@@ -443,10 +468,6 @@ def _validated_base_url(base_url: str) -> str:
     except ValueError as exc:
         raise RuntimeError(f"{PROVIDER_NAME}: base_url host has an invalid port "
                            f"({exc}); escalating to a human") from exc
-    if parsed.scheme != "https":
-        raise RuntimeError(f"{PROVIDER_NAME}: base_url must be https "
-                           f"(got {parsed.scheme or 'no scheme'!r}); the API key would cross "
-                           f"the network in cleartext. Escalating to a human.")
     if parsed.username or parsed.password:
         raise RuntimeError(f"{PROVIDER_NAME}: base_url for {host} embeds URL credentials; "
                            f"the endpoint must carry none. Escalating to a human.")
@@ -454,6 +475,18 @@ def _validated_base_url(base_url: str) -> str:
         raise RuntimeError(f"{PROVIDER_NAME}: base_url for {host} carries a query string or "
                            f"fragment; the endpoint must be a plain https URL. "
                            f"Escalating to a human.")
+    # Keyless RFC1918 only. The Mac decision proxy has no TLS and no credential;
+    # a configured key_env closes the door so a bearer never crosses cleartext.
+    # Loopback is deliberately not included: the upstream boundary refuses it.
+    if _is_rfc1918(host) and not str(_setting("key_env", "") or "").strip():
+        if parsed.scheme not in ("http", "https"):
+            raise RuntimeError(f"{PROVIDER_NAME}: base_url must be http or https on LAN "
+                               f"(got {parsed.scheme or 'no scheme'!r}); escalating to a human.")
+        return raw
+    if parsed.scheme != "https":
+        raise RuntimeError(f"{PROVIDER_NAME}: base_url must be https "
+                           f"(got {parsed.scheme or 'no scheme'!r}); the API key would cross "
+                           f"the network in cleartext. Escalating to a human.")
     if port not in (None, 443):
         raise RuntimeError(f"{PROVIDER_NAME}: base_url host {host} is on port {port}; only "
                            f"the default https port is accepted. Escalating to a human.")
